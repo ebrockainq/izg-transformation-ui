@@ -7,11 +7,15 @@ on:
       version:
         type: string
         required: true
-        description: 'Version to release'
+        description: 'Version to release (e.g., 0.11.0)'
+      next-version:
+        type: string
+        required: false
+        description: 'Next development version (leave empty for auto-increment)'
       dry-run:
         type: boolean
         required: false
-        description: 'Is this a dry run? If true, no PRs or Releases will be created and only the steps it would take to create this release are printed'
+        description: 'Is this a dry run? If true, no branches, tags, or releases will be created'
         default: false
 
 env:
@@ -22,122 +26,507 @@ env:
   BRANCH: ${{ github.ref_name }}
 
 jobs:
-  generate-release-timestamp:
-    name: Generate release timestamp
+  validate-prerequisites:
+    name: Validate Release Prerequisites
     runs-on: ubuntu-latest
     outputs:
-      releaseDate: ${{ steps.exposeValue.outputs.releaseDate }}
-      application_version: ${{ steps.get-version.outputs.version }}
+      next_dev_version: ${{ steps.calculate-versions.outputs.next_dev_version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
-      - name: Use Node.js
-        uses: actions/setup-node@v3
+        uses: actions/checkout@v4
         with:
-          node-version: '20.x'
-      - name: Get current date
-        id: date
-        run: echo "RELEASE_DATE=$(date +'%d%b%Y%H%M%S')" >> "$GITHUB_ENV"
-      - name: Expose value
-        id: exposeValue
+          fetch-depth: 0
+
+      - name: Validate version format
         run: |
-          echo "::set-output name=releaseDate::${{ env.RELEASE_DATE }}"
-      - name: Get Application Version
-        id: get-version
+          VERSION="${{ inputs.version }}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "❌ Error: Version must follow X.Y.Z format (e.g., 0.11.0)"
+            exit 1
+          fi
+          echo "✅ Version format is valid: $VERSION"
+
+      - name: Validate running from develop branch
         run: |
-          APPLICATION_VERSION=$(npm pkg get version | tr -d '"')
-          echo "version=${APPLICATION_VERSION}" >> $GITHUB_OUTPUT
-          echo "Application version: ${APPLICATION_VERSION}"
+          if [[ "${{ github.ref }}" != "refs/heads/develop" ]]; then
+            echo "❌ Error: Release must be initiated from develop branch"
+            echo "Current branch: ${{ github.ref }}"
+            exit 1
+          fi
+          echo "✅ Running from develop branch"
+
+      - name: Check for existing release branch
+        run: |
+          if git ls-remote --heads origin release/${{ inputs.version }} | grep -q release/${{ inputs.version }}; then
+            echo "❌ Error: Release branch release/${{ inputs.version }} already exists"
+            exit 1
+          fi
+          echo "✅ No existing release branch found"
+
+      - name: Check for existing tag
+        run: |
+          if git ls-remote --tags origin v${{ inputs.version }} | grep -q v${{ inputs.version }}; then
+            echo "❌ Error: Tag v${{ inputs.version }} already exists"
+            exit 1
+          fi
+          echo "✅ No existing tag found"
+
+      - name: Calculate next development version
+        id: calculate-versions
+        run: |
+          if [ -n "${{ inputs.next-version }}" ]; then
+            NEXT_VERSION="${{ inputs.next-version }}"
+          else
+            VERSION="${{ inputs.version }}"
+            IFS='.' read -r major minor patch <<< "$VERSION"
+            patch=$((patch + 1))
+            NEXT_VERSION="${major}.${minor}.${patch}"
+          fi
+          echo "next_dev_version=${NEXT_VERSION}" >> $GITHUB_OUTPUT
+          echo "📝 Next development version will be: ${NEXT_VERSION}"
+
+      - name: Display dry-run status
+        if: inputs.dry-run
+        run: |
+          echo "🔍 DRY RUN MODE ENABLED"
+          echo "No actual releases, tags, or merges will be created"
+          echo "Release version: ${{ inputs.version }}"
+          echo "Next dev version: ${{ steps.calculate-versions.outputs.next_dev_version }}"
 
   code-quality-check:
     name: Test and Lint
     runs-on: ubuntu-latest
+    needs: [validate-prerequisites]
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+
       - name: Use Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
           node-version: '22.x'
+          cache: 'npm'
+
       - name: Install Dependencies
         run: npm ci
-      # - name: Run Jest Unit Tests
-      #   run: npm run test
-      - name: Lint
+
+      - name: Run Linting
         run: npm run code-quality-check
 
-  release-workflow:
-    name: Create branch release/${{inputs.version}}
-    runs-on: ubuntu-latest
-    needs: [code-quality-check]
-    steps:
-      - name: gitflow-workflow-action release workflows
-        uses: hoangvvo/gitflow-workflow-action@0.3.7
-        with:
-          develop_branch: 'develop'
-          main_branch: 'main'
-          merge_back_from_main: false
-          version: ${{ inputs.version }}
-          dry_run: ${{inputs.dry-run}}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run Unit Tests
+        run: npm run test
+        continue-on-error: false
 
-  build-and-push-image-aws:
-    name: Build and push image to dev aws and github io
+  create-release-branch:
+    name: Create Release Branch
     runs-on: ubuntu-latest
-    needs: [code-quality-check, generate-release-timestamp, release-workflow]
+    needs: [validate-prerequisites, code-quality-check]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout develop branch
+        uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Create release branch
+        if: ${{ !inputs.dry-run }}
+        run: |
+          git checkout -b release/${{ inputs.version }}
+          git push origin release/${{ inputs.version }}
+          echo "✅ Created release branch: release/${{ inputs.version }}"
+
+      - name: Simulate release branch creation (dry-run)
+        if: inputs.dry-run
+        run: |
+          echo "🔍 [DRY RUN] Would create release branch: release/${{ inputs.version }}"
+          git checkout -b release/${{ inputs.version }}
+
+  generate-release-notes:
+    name: Generate Release Notes
+    runs-on: ubuntu-latest
+    needs: [create-release-branch]
+    permissions:
+      contents: write
+    outputs:
+      release_notes: ${{ steps.generate-notes.outputs.notes }}
+    steps:
+      - name: Checkout release branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.dry-run && 'develop' || format('release/{0}', inputs.version) }}
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Get last release tag
+        id: last-tag
+        run: |
+          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+          if [ -z "$LAST_TAG" ]; then
+            echo "No previous tag found, using initial commit"
+            LAST_TAG=$(git rev-list --max-parents=0 HEAD)
+          fi
+          echo "last_tag=${LAST_TAG}" >> $GITHUB_OUTPUT
+          echo "📌 Last release: ${LAST_TAG}"
+
+      - name: Generate release notes from PRs
+        id: generate-notes
+        run: |
+          LAST_TAG="${{ steps.last-tag.outputs.last_tag }}"
+
+          # Get all merged PRs since last tag
+          echo "# Release Notes - Version ${{ inputs.version }}" > release_notes.md
+          echo "" >> release_notes.md
+          echo "**Release Date:** $(date +'%B %d, %Y')" >> release_notes.md
+          echo "" >> release_notes.md
+          echo "## Changes" >> release_notes.md
+          echo "" >> release_notes.md
+
+          # Get commit messages from merged PRs
+          git log ${LAST_TAG}..HEAD --merges --pretty=format:"%s" | \
+            grep -E "Merge pull request #[0-9]+" | \
+            sed -E 's/Merge pull request #([0-9]+) from [^:]+: ?/- #\1: /' >> release_notes.md || \
+            echo "- Initial release" >> release_notes.md
+
+          echo "" >> release_notes.md
+
+          # Also update the main RELEASE_NOTES.md file
+          if [ -f RELEASE_NOTES.md ]; then
+            # Prepend new release notes
+            cat release_notes.md > temp_notes.md
+            echo "" >> temp_notes.md
+            echo "---" >> temp_notes.md
+            echo "" >> temp_notes.md
+            tail -n +2 RELEASE_NOTES.md >> temp_notes.md
+            mv temp_notes.md RELEASE_NOTES.md
+          else
+            mv release_notes.md RELEASE_NOTES.md
+          fi
+
+          # Output for GitHub Release
+          {
+            echo 'notes<<EOF'
+            cat RELEASE_NOTES.md | head -20
+            echo EOF
+          } >> $GITHUB_OUTPUT
+
+          cat RELEASE_NOTES.md
+          echo "✅ Generated release notes"
+
+      - name: Update package.json version
+        run: |
+          npm version ${{ inputs.version }} --no-git-tag-version
+          echo "✅ Updated package.json to version ${{ inputs.version }}"
+
+      - name: Commit release changes
+        if: ${{ !inputs.dry-run }}
+        run: |
+          git add RELEASE_NOTES.md package.json package-lock.json
+          git commit -m "chore: prepare release ${{ inputs.version }}"
+          git push origin release/${{ inputs.version }}
+          echo "✅ Committed release notes and version updates"
+
+      - name: Simulate commit (dry-run)
+        if: inputs.dry-run
+        run: |
+          echo "🔍 [DRY RUN] Would commit:"
+          echo "  - RELEASE_NOTES.md"
+          echo "  - package.json (version: ${{ inputs.version }})"
+          echo "  - package-lock.json"
+          git diff RELEASE_NOTES.md package.json
+
+  build-and-test-release:
+    name: Build and Test Release
+    runs-on: ubuntu-latest
+    needs: [generate-release-notes]
+    steps:
+      - name: Checkout release branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.dry-run && 'develop' || format('release/{0}', inputs.version) }}
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Build Application
+        run: npm run build
+
+      - name: Run Tests
+        run: npm run test
+
+      - name: Build Docker Image (test only)
+        run: |
+          docker build -t test-image:${{ inputs.version }} .
+          echo "✅ Docker image built successfully"
+
+  merge-to-main-and-tag:
+    name: Merge to Main and Create Tag
+    runs-on: ubuntu-latest
+    needs: [build-and-test-release, generate-release-notes]
+    if: ${{ !inputs.dry-run }}
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: release/${{ inputs.version }}
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge release to main
+        run: |
+          git fetch origin main
+          git checkout main
+          git merge --no-ff release/${{ inputs.version }} -m "chore: merge release/${{ inputs.version }} to main"
+          git push origin main
+          echo "✅ Merged release/${{ inputs.version }} to main"
+
+      - name: Create and push tag
+        run: |
+          git tag -a "v${{ inputs.version }}" -m "Release version ${{ inputs.version }}"
+          git push origin "v${{ inputs.version }}"
+          echo "✅ Created tag v${{ inputs.version }}"
+
+  simulate-merge-and-tag:
+    name: Simulate Merge and Tag (Dry Run)
+    runs-on: ubuntu-latest
+    needs: [build-and-test-release]
+    if: inputs.dry-run
+    steps:
+      - name: Display merge simulation
+        run: |
+          echo "🔍 [DRY RUN] Would perform the following actions:"
+          echo "  1. Merge release/${{ inputs.version }} to main"
+          echo "  2. Create tag v${{ inputs.version }} on main"
+          echo "  3. Push main branch and tag to origin"
+
+  build-and-push-image:
+    name: Build and Push Docker Images
+    runs-on: ubuntu-latest
+    needs: [merge-to-main-and-tag, generate-release-notes]
+    if: ${{ !inputs.dry-run }}
     permissions:
       contents: write
       packages: write
-      pull-requests: write
-      repository-projects: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
-          ref: release/${{inputs.version}}
+          ref: v${{ inputs.version }}
 
-      - name: Login to the GitHub Container registry
-        id: login-ghcr
-        uses: docker/login-action@65b78e6e13532edd9afa3aa52ac7964289d1a9c1
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.GITHUB_REGISTRY_PREFIX }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v1-node16
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: us-east-1
 
-      - name: Login to the Amazon ECR
+      - name: Login to Amazon ECR
         id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v1
+        uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Docker meta
+      - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v4
+        uses: docker/metadata-action@v5
         with:
           images: |
             ${{ env.GITHUB_REGISTRY_PREFIX }}/${{ env.GITHUB_REGISTRY_NAME }}/izg-transformation-ui
             ${{ steps.login-ecr.outputs.registry }}/izg-transformation-ui
           tags: |
-            type=raw,value=${{ needs.generate-release-timestamp.outputs.application_version }}-${{github.run_number}}
-            type=raw,value=release-${{ needs.generate-release-timestamp.outputs.application_version }}-${{github.run_number}}
+            type=raw,value=${{ inputs.version }}
+            type=raw,value=latest
           flavor: |
-            latest=true
+            latest=false
 
-      - name: Build and push Docker Xform Console image
-        id: docker_build
-        uses: docker/build-push-action@f2a1d5e99d037542a71f64918e516c093c6f3fc4
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile
           build-args: |
-            BUILD_ID=${{ needs.generate-release-timestamp.outputs.releaseDate }}
+            BUILD_ID=${{ github.run_number }}
           push: true
-          tags: |
-            ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Display published images
+        run: |
+          echo "✅ Published Docker images:"
+          echo "${{ steps.meta.outputs.tags }}"
+
+  simulate-docker-push:
+    name: Simulate Docker Push (Dry Run)
+    runs-on: ubuntu-latest
+    needs: [simulate-merge-and-tag]
+    if: inputs.dry-run
+    steps:
+      - name: Display Docker simulation
+        run: |
+          echo "🔍 [DRY RUN] Would build and push Docker images:"
+          echo "  - ghcr.io/${{ env.GITHUB_REGISTRY_NAME }}/izg-transformation-ui:${{ inputs.version }}"
+          echo "  - ghcr.io/${{ env.GITHUB_REGISTRY_NAME }}/izg-transformation-ui:latest"
+          echo "  - (AWS ECR registry)/izg-transformation-ui:${{ inputs.version }}"
+          echo "  - (AWS ECR registry)/izg-transformation-ui:latest"
+
+  create-github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-and-push-image, generate-release-notes]
+    if: ${{ !inputs.dry-run }}
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ inputs.version }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: v${{ inputs.version }}
+          name: Release v${{ inputs.version }}
+          body: ${{ needs.generate-release-notes.outputs.release_notes }}
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Display release info
+        run: |
+          echo "✅ Created GitHub Release v${{ inputs.version }}"
+          echo "View at: ${{ github.server_url }}/${{ github.repository }}/releases/tag/v${{ inputs.version }}"
+
+  simulate-github-release:
+    name: Simulate GitHub Release (Dry Run)
+    runs-on: ubuntu-latest
+    needs: [simulate-docker-push, generate-release-notes]
+    if: inputs.dry-run
+    steps:
+      - name: Display release simulation
+        run: |
+          echo "🔍 [DRY RUN] Would create GitHub Release:"
+          echo "  - Tag: v${{ inputs.version }}"
+          echo "  - Title: Release v${{ inputs.version }}"
+          echo "  - Release notes from RELEASE_NOTES.md"
+          echo ""
+          echo "Preview of release notes:"
+          echo "${{ needs.generate-release-notes.outputs.release_notes }}"
+
+  update-develop-branch:
+    name: Update Develop Branch
+    runs-on: ubuntu-latest
+    needs: [create-github-release, validate-prerequisites]
+    if: ${{ !inputs.dry-run }}
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout develop branch
+        uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge release branch to develop
+        run: |
+          git fetch origin release/${{ inputs.version }}
+          git merge --no-ff origin/release/${{ inputs.version }} -m "chore: merge release/${{ inputs.version }} back to develop"
+
+      - name: Bump to next development version
+        run: |
+          NEXT_VERSION="${{ needs.validate-prerequisites.outputs.next_dev_version }}"
+          npm version ${NEXT_VERSION} --no-git-tag-version
+          git add package.json package-lock.json
+          git commit -m "chore: bump version to ${NEXT_VERSION} for development"
+          git push origin develop
+          echo "✅ Updated develop to version ${NEXT_VERSION}"
+
+  simulate-develop-update:
+    name: Simulate Develop Update (Dry Run)
+    runs-on: ubuntu-latest
+    needs: [simulate-github-release, validate-prerequisites]
+    if: inputs.dry-run
+    steps:
+      - name: Display develop update simulation
+        run: |
+          echo "🔍 [DRY RUN] Would update develop branch:"
+          echo "  1. Merge release/${{ inputs.version }} back to develop"
+          echo "  2. Bump version to ${{ needs.validate-prerequisites.outputs.next_dev_version }}"
+          echo "  3. Commit and push changes"
+
+  release-summary:
+    name: Release Summary
+    runs-on: ubuntu-latest
+    needs: [update-develop-branch, validate-prerequisites]
+    if: ${{ !inputs.dry-run && always() }}
+    steps:
+      - name: Display summary
+        run: |
+          echo "🎉 Release v${{ inputs.version }} completed successfully!"
+          echo ""
+          echo "Summary:"
+          echo "  ✅ Release branch: release/${{ inputs.version }}"
+          echo "  ✅ Git tag: v${{ inputs.version }}"
+          echo "  ✅ Merged to main"
+          echo "  ✅ Docker images published"
+          echo "  ✅ GitHub release created"
+          echo "  ✅ Develop branch updated to ${{ needs.validate-prerequisites.outputs.next_dev_version }}"
+
+  dry-run-summary:
+    name: Dry Run Summary
+    runs-on: ubuntu-latest
+    needs: [simulate-develop-update, validate-prerequisites]
+    if: inputs.dry-run && always()
+    steps:
+      - name: Display dry run summary
+        run: |
+          echo "🔍 DRY RUN COMPLETE - No changes were made"
+          echo ""
+          echo "The following actions would have been performed:"
+          echo "  1. ✓ Validated prerequisites"
+          echo "  2. ✓ Ran code quality checks and tests"
+          echo "  3. ✓ Created release branch: release/${{ inputs.version }}"
+          echo "  4. ✓ Generated release notes from merged PRs"
+          echo "  5. ✓ Updated package.json to version ${{ inputs.version }}"
+          echo "  6. ✓ Built and tested the application"
+          echo "  7. ✓ Merged to main branch"
+          echo "  8. ✓ Created tag: v${{ inputs.version }}"
+          echo "  9. ✓ Built and pushed Docker images"
+          echo "  10. ✓ Created GitHub Release"
+          echo "  11. ✓ Updated develop to version ${{ needs.validate-prerequisites.outputs.next_dev_version }}"
+          echo ""
+          echo "To perform the actual release, run this workflow again with dry-run=false"

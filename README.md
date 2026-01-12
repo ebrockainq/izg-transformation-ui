@@ -8,6 +8,16 @@ This project contains source code for Xform Console. This is written using the f
 - Material UI
 - Docker Compose
 
+## 📦 Releases
+
+This project uses automated release management. See [RELEASING.md](./RELEASING.md) for detailed documentation or [RELEASE_QUICK_REFERENCE.md](./RELEASE_QUICK_REFERENCE.md) for a quick guide.
+
+**Quick Start:**
+
+1. Navigate to Actions → "Create Release Branch"
+2. Run with `dry-run=true` to test
+3. Run with `dry-run=false` to release
+
 ## Usage for local development
 
 The following prerequisites must be met for the first-time install and run the application on a local environment
@@ -20,7 +30,7 @@ The following prerequisites must be met for the first-time install and run the a
 
 Running the application either via npm or via Docker will use the .env file.
 
-_Copy_ the .env.example file in the repository to .env and update.  **DO NOT** edit .env.example.
+_Copy_ the .env.example file in the repository to .env and update. **DO NOT** edit .env.example.
 
 ### Step 2: Install Dependencies
 
@@ -38,7 +48,7 @@ Run
 npm run dev -- --port 80
 ```
 
-This will start the application on port 80.  The development Okta has redirects setup on http://localhost port 80.
+This will start the application on port 80. The development Okta has redirects setup on http://localhost port 80.
 
 ### After start
 
